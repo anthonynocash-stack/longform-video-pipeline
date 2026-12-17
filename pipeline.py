@@ -80,7 +80,7 @@ def make_scene_audio(tts, scene: dict, characters: dict, target: Path,
         def stamp(s):
             ms=int(s*1000); h,ms=divmod(ms,3600000); m,ms=divmod(ms,60000); sec,ms=divmod(ms,1000)
             return f"{h:02}:{m:02}:{sec:02},{ms:03}"
-        srt_lines.append(f"{len(srt_lines)//2+1}\n{stamp(begin)} --> {stamp(end)}\n{speaker}: {text}\n")
+        srt_lines.append(f"{len(srt_lines)+1}\n{stamp(begin)} --> {stamp(end)}\n{speaker}: {text}\n")
     return max(float(scene["duration_seconds"]), elapsed)
 
 def main():
@@ -124,25 +124,65 @@ def main():
                 generated=repo/".working_dir"/creative["name"]/"scene_1"/"video.mp4"
             if not generated.exists(): raise RuntimeError(f"ViMax did not produce a scene video for {sid}")
             shutil.copy2(generated,clip)
-        if not wav.exists():
-            make_scene_audio(tts,scene,spec["characters"],wav,dialogue,srt,elapsed)
-        duration=max(ffprobe_duration(clip),ffprobe_duration(wav))
+        scene_audio_duration=make_scene_audio(
+            tts,scene,spec["characters"],wav,dialogue,srt,elapsed
+        )
+        duration=max(ffprobe_duration(clip),scene_audio_duration)
         # Normalize each scene to common H.264/AAC inputs for concat demuxer.
         normalized_clip=clips/f"{sid}_norm.mp4"
-        run(["ffmpeg","-y","-i",str(clip),"-i",str(wav),"-vf",
+        run(["ffmpeg","-y","-stream_loop","-1","-i",str(clip),"-i",str(wav),"-vf",
           f"scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps={spec.get('fps',24)}",
           "-af","apad","-t",str(duration),"-c:v","libx264","-preset","ultrafast","-pix_fmt","yuv420p",
-          "-c:a","aac","-ar","48000","-ac","2","-shortest",str(normalized_clip)])
+          "-c:a","aac","-ar","48000","-ac","2",str(normalized_clip)])
         normalized.append(normalized_clip); elapsed += duration
         state["scenes"][sid]={"clip":str(clip),"audio":str(wav),"normalized":str(normalized_clip),"duration":duration}
         save_manifest(manifest_path,state)
     srt_path=work/"subtitles.srt"; srt_path.write_text("\n".join(srt),encoding="utf-8")
-    concat=work/"concat.txt"
-    concat.write_text("".join(f"file '{p.resolve().as_posix()}'\n" for p in normalized),encoding="utf-8")
     output=Path(args.output); output.parent.mkdir(parents=True,exist_ok=True)
-    run(["ffmpeg","-y","-f","concat","-safe","0","-i",str(concat),"-i",str(srt_path),
-      "-map","0:v","-map","0:a","-vf",f"subtitles={srt_path.resolve().as_posix()}",
-      "-c:v","libx264","-preset","ultrafast","-crf","23","-c:a","copy","-t","10800",str(output)])
+    # Burn subtitles in bounded ~7 minute parts, then stream-copy the parts.
+    target_chunk=float(spec.get("target_chunk_seconds",420))
+    chunk_files=[]; current=[]; current_duration=0.0; chunk_start=0.0
+    scene_durations=[state["scenes"][safe_id(x["id"])]["duration"] for x in spec["scenes"]]
+    all_cues=[]
+    for block in srt:
+        lines=block.strip().splitlines()
+        if len(lines)>=3:
+            all_cues.append((lines[1],"\n".join(lines[2:])))
+    def parse_stamp(value):
+        hh,mm,rest=value.split(":"); ss,ms=rest.split(",")
+        return int(hh)*3600+int(mm)*60+int(ss)+int(ms)/1000
+    cue_data=[(parse_stamp(x.split(" --> ")[0]),parse_stamp(x.split(" --> ")[1]),txt)
+              for x,txt in all_cues]
+    elapsed_before=0.0
+    for index,(clip_path,duration) in enumerate(zip(normalized,scene_durations)):
+        if current and current_duration+duration>target_chunk:
+            chunk_files.append((current,chunk_start,current_duration))
+            chunk_start+=current_duration; current=[]; current_duration=0.0
+        current.append(clip_path); current_duration+=duration
+    if current: chunk_files.append((current,chunk_start,current_duration))
+    final_chunks=[]
+    for ci,(items,begin,duration) in enumerate(chunk_files):
+        list_path=work/f"chunk_{ci:03}.txt"
+        list_path.write_text("".join(f"file '{p.resolve().as_posix()}'\n" for p in items),encoding="utf-8")
+        cues=[]
+        for cue_start,cue_end,txt in cue_data:
+            if begin <= cue_start < begin+duration:
+                def stamp(seconds):
+                    ms=int(max(0,seconds)*1000); h,ms=divmod(ms,3600000); m,ms=divmod(ms,60000); sec,ms=divmod(ms,1000)
+                    return f"{h:02}:{m:02}:{sec:02},{ms:03}"
+                cues.append(f"{len(cues)+1}\n{stamp(cue_start-begin)} --> {stamp(min(cue_end,begin+duration)-begin)}\n{txt}\n")
+        part_srt=work/f"chunk_{ci:03}.srt"; part_srt.write_text("\n".join(cues),encoding="utf-8")
+        part=work/f"chunk_{ci:03}.mp4"
+        escaped=part_srt.resolve().as_posix().replace(":","\\:").replace("'","\\'")
+        run(["ffmpeg","-y","-f","concat","-safe","0","-i",str(list_path),
+             "-vf",f"subtitles='{escaped}'","-c:v","libx264","-preset","ultrafast",
+             "-crf","23","-c:a","aac","-b:a","160k","-t",str(duration),str(part)])
+        final_chunks.append(part)
+    final_list=work/"final_concat.txt"
+    final_list.write_text("".join(f"file '{p.resolve().as_posix()}'\n" for p in final_chunks),encoding="utf-8")
+    run(["ffmpeg","-y","-f","concat","-safe","0","-i",str(final_list),
+         "-c","copy","-t","10800",str(output)])
     print(f"Created {output} ({min(elapsed,10800)/3600:.2f} hours)")
 
 if __name__=="__main__": main()
+
