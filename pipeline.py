@@ -118,7 +118,9 @@ def main():
             import yaml
             yaml_path.write_text(yaml.safe_dump(creative,allow_unicode=True),encoding="utf-8")
             env=os.environ.copy()
-            subprocess.run([sys.executable,"run_creative.py",str(yaml_path)],cwd=repo,env=env,check=True)
+            # ViMax runs with its repository as cwd, so pass an absolute path
+            # for the generated creative YAML stored in our work directory.
+            subprocess.run([sys.executable,"run_creative.py",str(yaml_path.resolve())],cwd=repo,env=env,check=True)
             generated=repo/".working_dir"/creative["name"]/"scene_0"/"video.mp4"
             if not generated.exists():
                 generated=repo/".working_dir"/creative["name"]/"scene_1"/"video.mp4"
