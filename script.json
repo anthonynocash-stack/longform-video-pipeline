@@ -1,0 +1,13 @@
+{
+  "title": "The Lantern at Low Tide",
+  "fps": 24,
+  "style": "Cinematic naturalistic fantasy, cool sea fog and warm lantern light",
+  "characters": {
+    "mara": { "description": "Mara, young lighthouse keeper, short dark curls, yellow raincoat, brass lantern", "kokoro_voice": "af_bella" },
+    "oren": { "description": "Oren, older fisherman, grey beard, green wool cap, weathered blue coat", "kokoro_voice": "am_michael" }
+  },
+  "scenes": [
+    { "id": "scene_001", "chapter": "arrival", "duration_seconds": 8, "camera": "Wide establishing shot, slow dolly toward lighthouse steps", "action": "Mara walks down wet stone steps, raising her lantern as wind moves her coat.", "characters": ["mara"], "dialogue": [{ "speaker": "mara", "text": "The tide is turning. Someone is out there." }] },
+    { "id": "scene_002", "chapter": "arrival", "duration_seconds": 8, "camera": "Over Mara's shoulder, then a gentle pan to the shoreline", "action": "Oren steps from the fog, lowers his net, and points toward a flickering offshore light.", "characters": ["mara", "oren"], "dialogue": [{ "speaker": "oren", "text": "I saw it beyond the reef. It answered the lighthouse." }, { "speaker": "mara", "text": "Then we have to warn the village." }] }
+  ]
+}
