@@ -62,15 +62,142 @@ def parse_srt_stamp(value: str) -> float:
     return int(hh) * 3600 + int(mm) * 60 + int(ss) + int(ms) / 1000.0
 
 
-def escape_drawtext(text: str) -> str:
-    cleaned = re.sub(r"[^\x20-\x7E]", " ", text)
-    return (
-        cleaned.replace("\\", "\\\\")
-        .replace(":", "\\:")
-        .replace("'", "\\'")
-        .replace("[", "\\[")
-        .replace("]", "\\]")
-    )
+import textwrap
+
+
+def _resolve_ref_image(char_id: str, char_cfg: dict) -> Path | None:
+    ref = char_cfg.get("reference_image")
+    if not ref:
+        return None
+    p = Path(ref)
+    if not p.is_absolute():
+        p = ROOT / p
+    return p.resolve() if p.exists() else None
+
+
+def _wrap_lines(text: str, width: int, max_lines: int = 3) -> list[str]:
+    cleaned = " ".join(str(text or "").split())
+    if not cleaned:
+        return []
+    lines = textwrap.wrap(cleaned, width=width)
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        lines[-1] = lines[-1][: max(0, width - 3)].rstrip() + "..."
+    return lines
+
+
+def _render_card_with_pil(
+    scene: dict,
+    characters: dict,
+    out_png: Path,
+    duration_sec: int,
+) -> bool:
+    try:
+        from PIL import Image, ImageDraw, ImageFont, ImageOps
+    except ImportError:
+        return False
+
+    W, H = 1280, 720
+    bg = Image.new("RGB", (W, H), (15, 23, 42))  # slate-900
+    draw = ImageDraw.Draw(bg)
+
+    def load_font(size: int, bold: bool = False):
+        candidates = (
+            [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+            ]
+            if bold
+            else [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+            ]
+        )
+        for path in candidates:
+            if Path(path).exists():
+                try:
+                    return ImageFont.truetype(path, size=size)
+                except OSError:
+                    pass
+        return ImageFont.load_default()
+
+    font_badge = load_font(18, bold=True)
+    font_title = load_font(30, bold=True)
+    font_body = load_font(20, bold=False)
+    font_small = load_font(16, bold=False)
+
+    # Top accent bar & header card
+    draw.rectangle([0, 0, W, 8], fill=(56, 189, 248))  # sky-400
+    sid = str(scene.get("id", "scene"))
+    chapter = str(scene.get("chapter", "Scene Slate"))
+    draw.rounded_rectangle([48, 28, W - 48, 92], radius=12, fill=(30, 41, 59), outline=(51, 65, 85), width=1)
+    draw.text((70, 48), f"{sid.upper()}  •  {chapter}  •  {duration_sec}s (LOCAL CARD)", fill=(125, 211, 252), font=font_badge)
+
+    # Action & Camera panel (left/top)
+    panel_bottom = 330
+    draw.rounded_rectangle([48, 112, W - 48, panel_bottom], radius=14, fill=(24, 34, 52), outline=(51, 65, 85), width=1)
+    draw.text((72, 130), "ACTION & DIRECTION", fill=(148, 163, 184), font=font_badge)
+
+    y_cursor = 162
+    for line in _wrap_lines(scene.get("action", ""), width=78, max_lines=3):
+        draw.text((72, y_cursor), line, fill=(248, 250, 252), font=font_title if y_cursor == 162 else font_body)
+        y_cursor += 36 if y_cursor == 162 else 28
+
+    cam_text = scene.get("camera", scene.get("camera_angle", "Medium shot"))
+    draw.text((72, panel_bottom - 44), f"Camera: {cam_text}", fill=(165, 243, 252), font=font_small)
+
+    # Character Reference Cards row (bottom)
+    scene_chars = scene.get("characters") or ([scene["speaker"]] if scene.get("speaker") else [])
+    if not scene_chars:
+        scene_chars = list(characters.keys())[:2]
+    scene_chars = scene_chars[:3]  # up to 3 cards side-by-side cleanly
+
+    draw.text((48, 352), "CHARACTER REFERENCE CARDS", fill=(148, 163, 184), font=font_badge)
+
+    num_cards = max(1, len(scene_chars))
+    gap = 20
+    total_w = W - 96 - gap * (num_cards - 1)
+    card_w = total_w // num_cards
+    card_top = 384
+    card_h = 286
+
+    palette = [(56, 189, 248), (251, 146, 60), (52, 211, 153)]
+
+    for idx, char_name in enumerate(scene_chars):
+        cfg = characters.get(char_name, {})
+        x0 = 48 + idx * (card_w + gap)
+        x1 = x0 + card_w
+        accent = palette[idx % len(palette)]
+
+        draw.rounded_rectangle([x0, card_top, x1, card_top + card_h], radius=14, fill=(30, 41, 59), outline=accent, width=2)
+
+        # Optional reference image thumbnail on left of card
+        ref_path = _resolve_ref_image(char_name, cfg)
+        text_x = x0 + 20
+        if ref_path:
+            try:
+                thumb = Image.open(ref_path).convert("RGB")
+                thumb_size = min(132, card_h - 40)
+                thumb = ImageOps.fit(thumb, (thumb_size, thumb_size), method=Image.Resampling.LANCZOS)
+                bg.paste(thumb, (x0 + 18, card_top + 20))
+                text_x = x0 + 18 + thumb_size + 16
+            except Exception:
+                pass
+
+        draw.text((text_x, card_top + 20), str(char_name).upper(), fill=accent, font=font_title)
+        desc = cfg.get("description") or cfg.get("visual_lock") or "Consistent character appearance"
+        wrap_w = max(18, (x1 - text_x - 18) // 11)
+        cy = card_top + 62
+        for dline in _wrap_lines(desc, width=wrap_w, max_lines=5):
+            draw.text((text_x, cy), dline, fill=(226, 232, 240), font=font_small)
+            cy += 24
+
+    # Footer note
+    draw.text((48, H - 34), "Local fallback card render • Re-run with --regen-fallbacks when Agnes Video is available", fill=(100, 116, 139), font=font_small)
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    bg.save(str(out_png), format="PNG")
+    return True
 
 
 def generate_ffmpeg_fallback_clip(
@@ -79,59 +206,73 @@ def generate_ffmpeg_fallback_clip(
     fps: int,
     out_clip: Path,
     reason: str,
+    characters: dict | None = None,
 ) -> None:
-    """Render simple animated stick-figure actors when Agnes Video is unavailable."""
-    from PIL import Image, ImageDraw
-
+    """Renders a clean character/scene reference card clip via Pillow + FFmpeg (or pure FFmpeg fallback)."""
     out_clip.parent.mkdir(parents=True, exist_ok=True)
     dur = max(4, min(12, int(duration_sec)))
     sid = safe_id(str(scene.get("id", "scene")))
-    action = str(scene.get("action", "walks forward")).lower()
-    actors = scene.get("characters") or [scene.get("speaker", "Character")]
-    actors = actors[:3]
-    colors = [(70, 160, 250), (250, 150, 65), (90, 210, 140)]
-    cmd = ["ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "1280x720",
-           "-r", str(fps), "-i", "-", "-an", "-c:v", "libx264", "-preset", "ultrafast",
-           "-crf", "23", "-pix_fmt", "yuv420p", str(out_clip)]
-    print(f"[Fallback] Drawing animated characters for {sid}; {reason[:100]}", flush=True)
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-    try:
-        for frame in range(dur * fps):
-            t = frame / fps
-            im = Image.new("RGB", (1280, 720), (25, 38, 62))
-            draw = ImageDraw.Draw(im)
-            draw.rectangle((0, 510, 1280, 720), fill=(38, 65, 75))
-            draw.text((35, 25), f"{sid} | stylized fallback", fill="white")
-            draw.text((35, 60), str(scene.get("action", ""))[:100], fill=(230, 235, 245))
-            for n, actor in enumerate(actors):
-                base_x = int(400 + n * 300 + 25 * math.sin(t * 2 + n))
-                walk = any(w in action for w in ("walk", "run", "step", "move"))
-                phase = math.sin(t * 7 + n) if walk else 0
-                cx, head_y = base_x, 265
-                color = colors[n % len(colors)]
-                draw.ellipse((cx-28, head_y-28, cx+28, head_y+28), fill=(230, 190, 150), outline=color, width=6)
-                draw.line((cx, head_y+28, cx, 410), fill=color, width=18)
-                draw.line((cx, 325, cx-65, 365+int(18*phase)), fill=color, width=13)
-                if "point" in action:
-                    arm_end = (cx+100, 330)
-                elif any(w in action for w in ("raise", "lift", "wave")):
-                    arm_end = (cx+65, 250+int(15*math.sin(t*5)))
-                else:
-                    arm_end = (cx+65, 365-int(18*phase))
-                draw.line((cx, 325, *arm_end), fill=color, width=13)
-                draw.line((cx, 410, cx-45+int(25*phase), 505), fill=color, width=14)
-                draw.line((cx, 410, cx+45-int(25*phase), 505), fill=color, width=14)
-                draw.text((cx-55, 525), str(actor)[:18], fill="white")
-            if proc.stdin is None:
-                raise RuntimeError("FFmpeg raw-video input was not opened")
-            proc.stdin.write(im.tobytes())
-        proc.stdin.close()
-        if proc.wait() != 0:
-            raise RuntimeError("FFmpeg failed while encoding the animated fallback clip")
-    finally:
-        if proc.poll() is None:
-            proc.kill()
+    card_png = out_clip.parent / f"{sid}_card.png"
 
+    print(f"[Fallback Card] Rendering clean reference card for {sid} ({dur}s). Reason: {reason[:120]}", flush=True)
+    used_pil = _render_card_with_pil(scene, characters or {}, card_png, dur)
+
+    if used_pil and card_png.exists():
+        # Subtle slow zoom-in over the reference card for gentle visual motion
+        total_frames = max(1, dur * fps)
+        vf = (
+            f"scale=1408:792,"
+            f"zoompan=z='min(zoom+0.0004,1.06)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={total_frames}:s=1280x720:fps={fps},"
+            f"format=yuv420p"
+        )
+        run(
+            [
+                "ffmpeg",
+                "-y",
+                "-loop",
+                "1",
+                "-i",
+                str(card_png),
+                "-vf",
+                vf,
+                "-t",
+                f"{dur}",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "23",
+                "-pix_fmt",
+                "yuv420p",
+                str(out_clip),
+            ]
+        )
+        return
+
+    # Pure FFmpeg fallback if Pillow is unavailable
+    label = re.sub(r"[^A-Za-z0-9 .,:-]", " ", f"{sid} | {scene.get('action', '')[:65]}")
+    run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=0x0f172a:s=1280x720:r={fps}:d={dur}",
+            "-vf",
+            f"drawtext=text='{label}':fontcolor=white:fontsize=24:x=48:y=60:box=1:boxcolor=0x1e293b@0.85:boxborderw=10,format=yuv420p",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            str(out_clip),
+        ]
+    )
 
 def load_tts_pipelines() -> dict[str, object]:
     try:
@@ -391,6 +532,7 @@ def main() -> None:
                         fps=fps,
                         out_clip=clip,
                         reason=fallback_reason or "Agnes video generation failed",
+                        characters=spec["characters"],
                     )
                     video_source = "ffmpeg_fallback"
                 else:
@@ -548,3 +690,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
