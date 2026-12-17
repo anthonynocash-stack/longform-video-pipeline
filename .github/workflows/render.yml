@@ -10,7 +10,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - uses: FedericoCarboni/setup-ffmpeg@v3
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Install ViMax
         run: |
           git clone --depth 1 https://github.com/lcy362/vimax-agnes.git vendor/vimax-agnes
