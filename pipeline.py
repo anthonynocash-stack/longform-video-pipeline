@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import re
 import shutil
@@ -79,47 +80,57 @@ def generate_ffmpeg_fallback_clip(
     out_clip: Path,
     reason: str,
 ) -> None:
-    """Generates a local 1280x720 H.264 clip when Agnes Video fails."""
+    """Render simple animated stick-figure actors when Agnes Video is unavailable."""
+    from PIL import Image, ImageDraw
+
     out_clip.parent.mkdir(parents=True, exist_ok=True)
     dur = max(4, min(12, int(duration_sec)))
     sid = safe_id(str(scene.get("id", "scene")))
-    action_txt = escape_drawtext(str(scene.get("action", "Scene action"))[:70])
-    cam_txt = escape_drawtext(str(scene.get("camera", scene.get("camera_angle", "Shot")))[:55])
-    header_txt = escape_drawtext(f"{sid} | FALLBACK CLIP ({dur}s)")
-
-    vf = (
-        f"scale=1280:720,"
-        f"geq=r='110+35*sin(2*PI*X/1280+T)':"
-        f"g='100+30*cos(2*PI*Y/720-T*0.7)':"
-        f"b='145+40*sin((X+Y)/320+T)',"
-        f"drawbox=x='mod(t*140,1160)':y=610:w=120:h=14:color=white@0.45:t=fill,"
-        f"drawtext=text='{header_txt}':fontcolor=white:fontsize=26:x=40:y=36:box=1:boxcolor=black@0.6:boxborderw=8,"
-        f"drawtext=text='Action\\: {action_txt}':fontcolor=white:fontsize=20:x=40:y=82:box=1:boxcolor=black@0.5:boxborderw=6,"
-        f"drawtext=text='Camera\\: {cam_txt}':fontcolor=white:fontsize=18:x=40:y=118:box=1:boxcolor=black@0.5:boxborderw=6"
-    )
-
-    print(f"[Fallback FFmpeg] Generating local 720p clip for {sid} ({dur}s). Reason: {reason[:120]}", flush=True)
-    run(
-        [
-            "ffmpeg",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            f"color=c=0x1e293b:s=1280x720:r={fps}:d={dur}",
-            "-vf",
-            vf,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "23",
-            "-pix_fmt",
-            "yuv420p",
-            str(out_clip),
-        ]
-    )
+    action = str(scene.get("action", "walks forward")).lower()
+    actors = scene.get("characters") or [scene.get("speaker", "Character")]
+    actors = actors[:3]
+    colors = [(70, 160, 250), (250, 150, 65), (90, 210, 140)]
+    cmd = ["ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "1280x720",
+           "-r", str(fps), "-i", "-", "-an", "-c:v", "libx264", "-preset", "ultrafast",
+           "-crf", "23", "-pix_fmt", "yuv420p", str(out_clip)]
+    print(f"[Fallback] Drawing animated characters for {sid}; {reason[:100]}", flush=True)
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    try:
+        for frame in range(dur * fps):
+            t = frame / fps
+            im = Image.new("RGB", (1280, 720), (25, 38, 62))
+            draw = ImageDraw.Draw(im)
+            draw.rectangle((0, 510, 1280, 720), fill=(38, 65, 75))
+            draw.text((35, 25), f"{sid} | stylized fallback", fill="white")
+            draw.text((35, 60), str(scene.get("action", ""))[:100], fill=(230, 235, 245))
+            for n, actor in enumerate(actors):
+                base_x = int(400 + n * 300 + 25 * math.sin(t * 2 + n))
+                walk = any(w in action for w in ("walk", "run", "step", "move"))
+                phase = math.sin(t * 7 + n) if walk else 0
+                cx, head_y = base_x, 265
+                color = colors[n % len(colors)]
+                draw.ellipse((cx-28, head_y-28, cx+28, head_y+28), fill=(230, 190, 150), outline=color, width=6)
+                draw.line((cx, head_y+28, cx, 410), fill=color, width=18)
+                draw.line((cx, 325, cx-65, 365+int(18*phase)), fill=color, width=13)
+                if "point" in action:
+                    arm_end = (cx+100, 330)
+                elif any(w in action for w in ("raise", "lift", "wave")):
+                    arm_end = (cx+65, 250+int(15*math.sin(t*5)))
+                else:
+                    arm_end = (cx+65, 365-int(18*phase))
+                draw.line((cx, 325, *arm_end), fill=color, width=13)
+                draw.line((cx, 410, cx-45+int(25*phase), 505), fill=color, width=14)
+                draw.line((cx, 410, cx+45-int(25*phase), 505), fill=color, width=14)
+                draw.text((cx-55, 525), str(actor)[:18], fill="white")
+            if proc.stdin is None:
+                raise RuntimeError("FFmpeg raw-video input was not opened")
+            proc.stdin.write(im.tobytes())
+        proc.stdin.close()
+        if proc.wait() != 0:
+            raise RuntimeError("FFmpeg failed while encoding the animated fallback clip")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
 
 
 def load_tts_pipelines() -> dict[str, object]:
@@ -537,4 +548,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
