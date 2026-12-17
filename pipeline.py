@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Checkpointed script-to-video pipeline using ViMax-Agnes, Kokoro and FFmpeg.
+
+Each JSON scene is sent to ViMax as a one-scene creative, so video generation
+remains short-shot based. Speech is synthesized per dialogue line and placed
+sequentially over that scene. Requires a usable Agnes API key and FFmpeg.
+"""
+from __future__ import annotations
+import argparse, json, os, re, shutil, subprocess, sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+
+def run(cmd: list[str]) -> None:
+    subprocess.run(cmd, check=True)
+
+def ffprobe_duration(path: Path) -> float:
+    out = subprocess.check_output(["ffprobe","-v","error","-show_entries",
+        "format=duration","-of","default=noprint_wrappers=1:nokey=1",str(path)],text=True)
+    return float(out.strip())
+
+def safe_id(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", value)
+
+def save_manifest(path: Path, state: dict) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+def load_tts():
+    try:
+        import torch
+        from kokoro import KPipeline
+    except ImportError as e:
+        raise RuntimeError("Install Kokoro and its documented runtime dependencies first.") from e
+    # Kokoro's English pipeline supports preset voices such as af_bella/am_michael.
+    return KPipeline(lang_code="a")
+
+def synthesize(pipeline, text: str, voice: str, output: Path) -> None:
+    import soundfile as sf
+    import numpy as np
+    chunks = []
+    for _, _, audio in pipeline(text, voice=voice, speed=1.0):
+        if audio is not None:
+            chunks.append(audio.cpu().numpy() if hasattr(audio, "cpu") else np.asarray(audio))
+    if not chunks:
+        raise RuntimeError(f"Kokoro returned no audio for: {text[:60]}")
+    sf.write(str(output), np.concatenate(chunks), 24000)
+
+def make_scene_audio(tts, scene: dict, characters: dict, target: Path,
+                     dialogue_dir: Path, srt_lines: list[str], start_time: float) -> float:
+    lines = scene.get("dialogue", [])
+    rendered, elapsed = [], 0.0
+    for index, line in enumerate(lines):
+        speaker = line["speaker"]
+        if speaker not in characters:
+            raise ValueError(f"Unknown speaker {speaker!r}")
+        wav = dialogue_dir / f"{safe_id(scene['id'])}_{index:03}.wav"
+        if not wav.exists():
+            synthesize(tts, line["text"], characters[speaker]["kokoro_voice"], wav)
+        duration = ffprobe_duration(wav)
+        rendered.append((wav, elapsed, duration, speaker, line["text"]))
+        elapsed += duration + 0.25
+    if elapsed == 0:
+        run(["ffmpeg","-y","-f","lavfi","-i","anullsrc=r=24000:cl=stereo",
+             "-t",str(scene["duration_seconds"]),"-c:a","pcm_s16le",str(target)])
+        return float(scene["duration_seconds"])
+    inputs=[]
+    for wav, _, _, _, _ in rendered:
+        inputs += ["-i",str(wav)]
+    filters=[]
+    for i, (_, delay, _, _, _) in enumerate(rendered):
+        filters.append(f"[{i}:a]adelay={int(delay*1000)}|{int(delay*1000)},aformat=sample_rates=24000:channel_layouts=stereo[a{i}]")
+    labels="".join(f"[a{i}]" for i in range(len(rendered)))
+    filters.append(f"{labels}amix=inputs={len(rendered)}:duration=longest:normalize=0[out]")
+    run(["ffmpeg","-y",*inputs,"-filter_complex",";".join(filters),"-map","[out]",
+         "-c:a","pcm_s16le",str(target)])
+    for _, delay, dur, speaker, text in rendered:
+        begin=start_time+delay; end=begin+dur
+        def stamp(s):
+            ms=int(s*1000); h,ms=divmod(ms,3600000); m,ms=divmod(ms,60000); sec,ms=divmod(ms,1000)
+            return f"{h:02}:{m:02}:{sec:02},{ms:03}"
+        srt_lines.append(f"{len(srt_lines)//2+1}\n{stamp(begin)} --> {stamp(end)}\n{speaker}: {text}\n")
+    return max(float(scene["duration_seconds"]), elapsed)
+
+def main():
+    ap=argparse.ArgumentParser()
+    ap.add_argument("--script",default="script.json")
+    ap.add_argument("--work",default="work")
+    ap.add_argument("--output",default="output/final.mp4")
+    ap.add_argument("--vimax",default="vendor/vimax-agnes")
+    args=ap.parse_args()
+    if not os.getenv("AGNES_API_KEY"):
+        raise SystemExit("Set AGNES_API_KEY to a valid Agnes API key.")
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        raise SystemExit("Install FFmpeg and ensure ffmpeg/ffprobe are on PATH.")
+    spec=json.loads(Path(args.script).read_text(encoding="utf-8"))
+    work=Path(args.work); clips=work/"clips"; audio=work/"audio"; dialogue=work/"dialogue"
+    for d in (clips,audio,dialogue): d.mkdir(parents=True,exist_ok=True)
+    manifest_path=work/"manifest.json"
+    state=json.loads(manifest_path.read_text()) if manifest_path.exists() else {"scenes":{}}
+    repo=Path(args.vimax).resolve()
+    if not (repo/"run_creative.py").exists():
+        raise SystemExit(f"ViMax repository missing at {repo}; clone https://github.com/lcy362/vimax-agnes.git there.")
+    tts=load_tts()
+    srt=[]; elapsed=0.0; normalized=[]
+    for scene in spec["scenes"]:
+        sid=safe_id(scene["id"]); clip=clips/f"{sid}.mp4"; wav=audio/f"{sid}.wav"
+        prompt=("Characters: " + "; ".join(spec["characters"][c]["description"] for c in scene.get("characters",[]))
+          + "\nAction: " + scene["action"] + "\nCamera: " + scene.get("camera","static cinematic shot")
+          + "\nVisual style: " + spec.get("style","cinematic"))
+        if not clip.exists():
+            creative={"name":f"longform_{sid}","idea":prompt,
+              "user_requirement":f"Exactly one scene, {int(scene['duration_seconds'])} seconds, 16:9 landscape. Preserve described character appearance and show the specified action.",
+              "style":spec.get("style","cinematic"),"chaining_mode":"none",
+              "video_width":1280,"video_height":720}
+            yaml_path=work/f"{sid}.yaml"
+            import yaml
+            yaml_path.write_text(yaml.safe_dump(creative,allow_unicode=True),encoding="utf-8")
+            env=os.environ.copy()
+            subprocess.run([sys.executable,"run_creative.py",str(yaml_path)],cwd=repo,env=env,check=True)
+            generated=repo/".working_dir"/creative["name"]/"scene_0"/"video.mp4"
+            if not generated.exists():
+                generated=repo/".working_dir"/creative["name"]/"scene_1"/"video.mp4"
+            if not generated.exists(): raise RuntimeError(f"ViMax did not produce a scene video for {sid}")
+            shutil.copy2(generated,clip)
+        if not wav.exists():
+            make_scene_audio(tts,scene,spec["characters"],wav,dialogue,srt,elapsed)
+        duration=max(ffprobe_duration(clip),ffprobe_duration(wav))
+        # Normalize each scene to common H.264/AAC inputs for concat demuxer.
+        normalized_clip=clips/f"{sid}_norm.mp4"
+        run(["ffmpeg","-y","-i",str(clip),"-i",str(wav),"-vf",
+          f"scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps={spec.get('fps',24)}",
+          "-af","apad","-t",str(duration),"-c:v","libx264","-preset","ultrafast","-pix_fmt","yuv420p",
+          "-c:a","aac","-ar","48000","-ac","2","-shortest",str(normalized_clip)])
+        normalized.append(normalized_clip); elapsed += duration
+        state["scenes"][sid]={"clip":str(clip),"audio":str(wav),"normalized":str(normalized_clip),"duration":duration}
+        save_manifest(manifest_path,state)
+    srt_path=work/"subtitles.srt"; srt_path.write_text("\n".join(srt),encoding="utf-8")
+    concat=work/"concat.txt"
+    concat.write_text("".join(f"file '{p.resolve().as_posix()}'\n" for p in normalized),encoding="utf-8")
+    output=Path(args.output); output.parent.mkdir(parents=True,exist_ok=True)
+    run(["ffmpeg","-y","-f","concat","-safe","0","-i",str(concat),"-i",str(srt_path),
+      "-map","0:v","-map","0:a","-vf",f"subtitles={srt_path.resolve().as_posix()}",
+      "-c:v","libx264","-preset","ultrafast","-crf","23","-c:a","copy","-t","10800",str(output)])
+    print(f"Created {output} ({min(elapsed,10800)/3600:.2f} hours)")
+
+if __name__=="__main__": main()
