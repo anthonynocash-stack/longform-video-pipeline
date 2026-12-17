@@ -17,7 +17,7 @@ This project is open-source, but Agnes inference uses an upstream service. Its f
 2. Open **Actions → Render long-form video → Run workflow**.
 3. Download `longform-video` from the completed run's artifacts if a render succeeds.
 
-The workflow installs ViMax and the Python dependencies, then runs `pipeline.py --script script.json`. It uses CPU PyTorch 2.9.1 because newer builds removed `torch.jit.script`, which Kokoro's current spaCy dependency imports. The `HF_TOKEN` warning from Kokoro is informational; a Hugging Face token is optional for public model downloads.
+The workflow installs ViMax and the Python dependencies, then runs `pipeline.py --script script.json`. The wrapper calls ViMax’s video generator directly with each authored scene prompt, bypassing ViMax’s story-writing and automatic reference-image stages. It uses CPU PyTorch 2.9.1 because newer builds removed `torch.jit.script`, which Kokoro's current spaCy dependency imports. The `HF_TOKEN` warning from Kokoro is informational; a Hugging Face token is optional for public model downloads.
 
 ## Run locally (Ubuntu/Colab)
 
