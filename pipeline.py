@@ -100,8 +100,18 @@ def main():
     manifest_path=work/"manifest.json"
     state=json.loads(manifest_path.read_text()) if manifest_path.exists() else {"scenes":{}}
     repo=Path(args.vimax).resolve()
-    if not (repo/"run_creative.py").exists():
+    if not (repo/"pipelines"/"idea2video_pipeline.py").exists():
         raise SystemExit(f"ViMax repository missing at {repo}; clone https://github.com/lcy362/vimax-agnes.git there.")
+    # Call ViMax's video backend directly; skip its story writer and image
+    # generator so only the authored scene prompt reaches Agnes chat/video.
+    sys.path.insert(0,str(repo))
+    from pipelines.idea2video_pipeline import Idea2VideoPipeline
+    video_pipeline=Idea2VideoPipeline(
+        api_key=os.environ["AGNES_API_KEY"],video_duration=8,
+        video_width=1280,video_height=720,
+        working_dir=str(work/"vimax_cache")
+    )
+    video_generator=video_pipeline.video_generator
     tts=load_tts()
     srt=[]; elapsed=0.0; normalized=[]
     for scene in spec["scenes"]:
@@ -110,32 +120,29 @@ def main():
           + "\nAction: " + scene["action"] + "\nCamera: " + scene.get("camera","static cinematic shot")
           + "\nVisual style: " + spec.get("style","cinematic"))
         if not clip.exists():
-            creative={"name":f"longform_{sid}","idea":prompt,
-              "user_requirement":f"Exactly one scene, {int(scene['duration_seconds'])} seconds, 16:9 landscape. Preserve described character appearance and show the specified action.",
-              "style":spec.get("style","cinematic"),"chaining_mode":"none",
-              "video_width":1280,"video_height":720}
-            yaml_path=work/f"{sid}.yaml"
-            import yaml
-            yaml_path.write_text(yaml.safe_dump(creative,allow_unicode=True),encoding="utf-8")
-            env=os.environ.copy()
-            # ViMax runs with its repository as cwd, so pass an absolute path
-            # for the generated creative YAML stored in our work directory.
-            command=[sys.executable,"run_creative.py",str(yaml_path.resolve())]
+            ref_paths=[]
+            for character_id in scene.get("characters",[]):
+                ref=spec["characters"][character_id].get("reference_image")
+                if ref:
+                    ref_path=Path(ref)
+                    if not ref_path.is_absolute(): ref_path=ROOT/ref_path
+                    if ref_path.exists(): ref_paths.append(str(ref_path.resolve()))
+            import asyncio
             for attempt in range(1,4):
                 try:
-                    subprocess.run(command,cwd=repo,env=env,check=True)
+                    video=asyncio.run(video_generator.generate_single_video(
+                        prompt=prompt,reference_image_paths=ref_paths,
+                        duration=max(4,min(12,int(scene["duration_seconds"]))),
+                        width=1280,height=720
+                    ))
+                    video.save(str(clip))
                     break
-                except subprocess.CalledProcessError:
+                except Exception:
                     if attempt == 3:
                         raise
                     delay=15*attempt
-                    print(f"ViMax/Agnes attempt {attempt} failed; retrying in {delay}s.",flush=True)
+                    print(f"Agnes video attempt {attempt} failed; retrying in {delay}s.",flush=True)
                     time.sleep(delay)
-            generated=repo/".working_dir"/creative["name"]/"scene_0"/"video.mp4"
-            if not generated.exists():
-                generated=repo/".working_dir"/creative["name"]/"scene_1"/"video.mp4"
-            if not generated.exists(): raise RuntimeError(f"ViMax did not produce a scene video for {sid}")
-            shutil.copy2(generated,clip)
         scene_audio_duration=make_scene_audio(
             tts,scene,spec["characters"],wav,dialogue,srt,elapsed
         )
