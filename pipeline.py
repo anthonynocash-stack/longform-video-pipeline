@@ -6,7 +6,7 @@ remains short-shot based. Speech is synthesized per dialogue line and placed
 sequentially over that scene. Requires a usable Agnes API key and FFmpeg.
 """
 from __future__ import annotations
-import argparse, json, os, re, shutil, subprocess, sys
+import argparse, json, os, re, shutil, subprocess, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -120,7 +120,17 @@ def main():
             env=os.environ.copy()
             # ViMax runs with its repository as cwd, so pass an absolute path
             # for the generated creative YAML stored in our work directory.
-            subprocess.run([sys.executable,"run_creative.py",str(yaml_path.resolve())],cwd=repo,env=env,check=True)
+            command=[sys.executable,"run_creative.py",str(yaml_path.resolve())]
+            for attempt in range(1,4):
+                try:
+                    subprocess.run(command,cwd=repo,env=env,check=True)
+                    break
+                except subprocess.CalledProcessError:
+                    if attempt == 3:
+                        raise
+                    delay=15*attempt
+                    print(f"ViMax/Agnes attempt {attempt} failed; retrying in {delay}s.",flush=True)
+                    time.sleep(delay)
             generated=repo/".working_dir"/creative["name"]/"scene_0"/"video.mp4"
             if not generated.exists():
                 generated=repo/".working_dir"/creative["name"]/"scene_1"/"video.mp4"
@@ -187,4 +197,3 @@ def main():
     print(f"Created {output} ({min(elapsed,10800)/3600:.2f} hours)")
 
 if __name__=="__main__": main()
-
