@@ -61,13 +61,73 @@ def parse_srt_stamp(value: str) -> float:
     return int(hh) * 3600 + int(mm) * 60 + int(ss) + int(ms) / 1000.0
 
 
+def escape_drawtext(text: str) -> str:
+    cleaned = re.sub(r"[^\x20-\x7E]", " ", text)
+    return (
+        cleaned.replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "\\'")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+    )
+
+
+def generate_ffmpeg_fallback_clip(
+    scene: dict,
+    duration_sec: int,
+    fps: int,
+    out_clip: Path,
+    reason: str,
+) -> None:
+    """Generates a local 1280x720 H.264 clip when Agnes Video fails."""
+    out_clip.parent.mkdir(parents=True, exist_ok=True)
+    dur = max(4, min(12, int(duration_sec)))
+    sid = safe_id(str(scene.get("id", "scene")))
+    action_txt = escape_drawtext(str(scene.get("action", "Scene action"))[:70])
+    cam_txt = escape_drawtext(str(scene.get("camera", scene.get("camera_angle", "Shot")))[:55])
+    header_txt = escape_drawtext(f"{sid} | FALLBACK CLIP ({dur}s)")
+
+    vf = (
+        f"scale=1280:720,"
+        f"geq=r='110+35*sin(2*PI*X/1280+T)':"
+        f"g='100+30*cos(2*PI*Y/720-T*0.7)':"
+        f"b='145+40*sin((X+Y)/320+T)',"
+        f"drawbox=x='mod(t*140,1160)':y=610:w=120:h=14:color=white@0.45:t=fill,"
+        f"drawtext=text='{header_txt}':fontcolor=white:fontsize=26:x=40:y=36:box=1:boxcolor=black@0.6:boxborderw=8,"
+        f"drawtext=text='Action\\: {action_txt}':fontcolor=white:fontsize=20:x=40:y=82:box=1:boxcolor=black@0.5:boxborderw=6,"
+        f"drawtext=text='Camera\\: {cam_txt}':fontcolor=white:fontsize=18:x=40:y=118:box=1:boxcolor=black@0.5:boxborderw=6"
+    )
+
+    print(f"[Fallback FFmpeg] Generating local 720p clip for {sid} ({dur}s). Reason: {reason[:120]}", flush=True)
+    run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=0x1e293b:s=1280x720:r={fps}:d={dur}",
+            "-vf",
+            vf,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            str(out_clip),
+        ]
+    )
+
+
 def load_tts_pipelines() -> dict[str, object]:
     try:
         import torch  # noqa: F401
         from kokoro import KPipeline
     except ImportError as e:
         raise RuntimeError("Install Kokoro and its documented runtime dependencies first.") from e
-    # Load American ('a') and British ('b') pipelines so matching voices use matching G2P.
     return {
         "a": KPipeline(lang_code="a"),
         "b": KPipeline(lang_code="b"),
@@ -153,7 +213,20 @@ def make_scene_audio(
         )
     labels = "".join(f"[a{i}]" for i in range(len(rendered)))
     filters.append(f"{labels}amix=inputs={len(rendered)}:duration=longest:normalize=0[out]")
-    run(["ffmpeg", "-y", *inputs, "-filter_complex", ";".join(filters), "-map", "[out]", "-c:a", "pcm_s16le", str(target)])
+    run(
+        [
+            "ffmpeg",
+            "-y",
+            *inputs,
+            "-filter_complex",
+            ";".join(filters),
+            "-map",
+            "[out]",
+            "-c:a",
+            "pcm_s16le",
+            str(target),
+        ]
+    )
 
     for _, delay, dur, speaker, text in rendered:
         begin = start_time + delay
@@ -171,10 +244,26 @@ def main() -> None:
     ap.add_argument("--work", default="work")
     ap.add_argument("--output", default="output/final.mp4")
     ap.add_argument("--vimax", default="vendor/vimax-agnes")
+    ap.add_argument(
+        "--fallback-ffmpeg",
+        action="store_true",
+        help="Generate a local 720p FFmpeg clip and record fallback status in manifest.json when Agnes Video fails.",
+    )
+    ap.add_argument(
+        "--max-video-attempts",
+        type=int,
+        default=1,
+        help="Outer attempts per scene for Agnes Video (default: 1 since Agnes API already retries internally).",
+    )
+    ap.add_argument(
+        "--regen-fallbacks",
+        action="store_true",
+        help="Re-attempt Agnes Video for scenes previously recorded with video_source='ffmpeg_fallback'.",
+    )
     args = ap.parse_args()
 
-    if not os.getenv("AGNES_API_KEY"):
-        raise SystemExit("Set AGNES_API_KEY to a valid Agnes API key.")
+    if not os.getenv("AGNES_API_KEY") and not args.fallback_ffmpeg:
+        raise SystemExit("Set AGNES_API_KEY to a valid Agnes API key, or pass --fallback-ffmpeg.")
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         raise SystemExit("Install FFmpeg and ensure ffmpeg/ffprobe are on PATH.")
 
@@ -187,48 +276,63 @@ def main() -> None:
         d.mkdir(parents=True, exist_ok=True)
 
     manifest_path = work / "manifest.json"
-    state = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {"scenes": {}}
+    state = (
+        json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest_path.exists()
+        else {"scenes": {}, "summary": {}}
+    )
+    state.setdefault("scenes", {})
 
     repo = Path(args.vimax).resolve()
     if not (repo / "pipelines" / "idea2video_pipeline.py").exists():
-        raise SystemExit(f"ViMax repository missing at {repo}; clone https://github.com/lcy362/vimax-agnes.git there.")
+        raise SystemExit(
+            f"ViMax repository missing at {repo}; clone https://github.com/lcy362/vimax-agnes.git there."
+        )
 
     sys.path.insert(0, str(repo))
     from pipelines.idea2video_pipeline import Idea2VideoPipeline
 
-    video_pipeline = Idea2VideoPipeline(
-        api_key=os.environ["AGNES_API_KEY"],
-        video_duration=8,
-        video_width=1280,
-        video_height=720,
-        working_dir=str(work / "vimax_cache"),
-    )
-    video_generator = video_pipeline.video_generator
+    video_generator = None
+    if os.getenv("AGNES_API_KEY"):
+        video_pipeline = Idea2VideoPipeline(
+            api_key=os.environ["AGNES_API_KEY"],
+            video_duration=8,
+            video_width=1280,
+            video_height=720,
+            working_dir=str(work / "vimax_cache"),
+        )
+        video_generator = video_pipeline.video_generator
+
     tts_pipelines = load_tts_pipelines()
 
     srt: list[str] = []
     elapsed = 0.0
     normalized: list[Path] = []
     fps = int(spec.get("fps", 24))
+    max_attempts = max(1, int(args.max_video_attempts))
 
     for scene in spec["scenes"]:
         sid = safe_id(scene["id"])
         clip = clips / f"{sid}.mp4"
         wav = audio / f"{sid}.wav"
         scene_chars = scene.get("characters") or ([scene["speaker"]] if scene.get("speaker") else [])
+        prev_scene_state = state["scenes"].get(sid, {})
+        prev_source = prev_scene_state.get("video_source", "unknown")
 
-        prompt = (
-            "Characters: "
-            + "; ".join(character_desc(spec["characters"][c]) for c in scene_chars if c in spec["characters"])
-            + "\nAction: "
-            + scene["action"]
-            + "\nCamera: "
-            + scene.get("camera", scene.get("camera_angle", "static cinematic shot"))
-            + "\nVisual style: "
-            + spec.get("style", "cinematic")
-        )
+        req_dur = max(4, min(12, int(round(scene_target_duration(scene)))))
+        should_regen_fallback = args.regen_fallbacks and prev_source == "ffmpeg_fallback"
 
-        if not clip.exists():
+        if not clip.exists() or should_regen_fallback:
+            prompt = (
+                "Characters: "
+                + "; ".join(character_desc(spec["characters"][c]) for c in scene_chars if c in spec["characters"])
+                + "\nAction: "
+                + scene["action"]
+                + "\nCamera: "
+                + scene.get("camera", scene.get("camera_angle", "static cinematic shot"))
+                + "\nVisual style: "
+                + spec.get("style", "cinematic")
+            )
             ref_paths: list[str] = []
             for character_id in scene_chars:
                 ref = spec["characters"].get(character_id, {}).get("reference_image")
@@ -239,26 +343,58 @@ def main() -> None:
                     if ref_path.exists():
                         ref_paths.append(str(ref_path.resolve()))
 
-            req_dur = max(4, min(12, int(round(scene_target_duration(scene)))))
-            for attempt in range(1, 4):
-                try:
-                    video = asyncio.run(
-                        video_generator.generate_single_video(
-                            prompt=prompt,
-                            reference_image_paths=ref_paths,
-                            duration=req_dur,
-                            width=1280,
-                            height=720,
+            video_source = "agnes_api"
+            fallback_reason: str | None = None
+            generated_via_agnes = False
+
+            if video_generator is not None:
+                for attempt in range(1, max_attempts + 1):
+                    try:
+                        video = asyncio.run(
+                            video_generator.generate_single_video(
+                                prompt=prompt,
+                                reference_image_paths=ref_paths,
+                                duration=req_dur,
+                                width=1280,
+                                height=720,
+                            )
                         )
+                        video.save(str(clip))
+                        generated_via_agnes = True
+                        break
+                    except Exception as exc:
+                        fallback_reason = f"{type(exc).__name__}: {exc}"
+                        if attempt == max_attempts:
+                            break
+                        delay = 10 * attempt
+                        print(f"Agnes video attempt {attempt} failed; retrying in {delay}s.", flush=True)
+                        time.sleep(delay)
+            else:
+                fallback_reason = "AGNES_API_KEY not set"
+
+            if not generated_via_agnes:
+                if args.fallback_ffmpeg:
+                    generate_ffmpeg_fallback_clip(
+                        scene=scene,
+                        duration_sec=req_dur,
+                        fps=fps,
+                        out_clip=clip,
+                        reason=fallback_reason or "Agnes video generation failed",
                     )
-                    video.save(str(clip))
-                    break
-                except Exception:
-                    if attempt == 3:
-                        raise
-                    delay = 15 * attempt
-                    print(f"Agnes video attempt {attempt} failed; retrying in {delay}s.", flush=True)
-                    time.sleep(delay)
+                    video_source = "ffmpeg_fallback"
+                else:
+                    raise RuntimeError(f"Agnes video failed for scene {sid}: {fallback_reason}")
+
+            state["scenes"][sid] = {
+                **prev_scene_state,
+                "clip": str(clip),
+                "video_source": video_source,
+                "fallback": video_source == "ffmpeg_fallback",
+                "fallback_reason": fallback_reason if video_source == "ffmpeg_fallback" else None,
+            }
+            save_manifest(manifest_path, state)
+        else:
+            video_source = prev_source
 
         scene_audio_duration = make_scene_audio(tts_pipelines, scene, spec["characters"], wav, dialogue, srt, elapsed)
         duration = max(ffprobe_duration(clip), scene_audio_duration)
@@ -301,6 +437,9 @@ def main() -> None:
             "audio": str(wav),
             "normalized": str(normalized_clip),
             "duration": duration,
+            "video_source": video_source,
+            "fallback": video_source == "ffmpeg_fallback",
+            "fallback_reason": state["scenes"].get(sid, {}).get("fallback_reason"),
         }
         save_manifest(manifest_path, state)
 
@@ -384,7 +523,16 @@ def main() -> None:
     final_list = work / "final_concat.txt"
     final_list.write_text("".join(f"file '{p.resolve().as_posix()}'\n" for p in final_chunks), encoding="utf-8")
     run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(final_list), "-c", "copy", "-t", "10800", str(output)])
-    print(f"Created {output} ({min(elapsed, 10800) / 3600:.2f} hours)")
+
+    fallback_count = sum(1 for v in state["scenes"].values() if v.get("video_source") == "ffmpeg_fallback")
+    state["summary"] = {
+        "total_scenes": len(state["scenes"]),
+        "fallback_clips": fallback_count,
+        "agnes_clips": len(state["scenes"]) - fallback_count,
+        "final_output": str(output),
+    }
+    save_manifest(manifest_path, state)
+    print(f"Created {output} ({min(elapsed, 10800) / 3600:.2f} hours) | fallback_clips={fallback_count}")
 
 
 if __name__ == "__main__":
