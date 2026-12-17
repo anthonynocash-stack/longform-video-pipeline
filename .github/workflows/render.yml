@@ -23,7 +23,7 @@ jobs:
       - name: Generate and assemble
         env:
           AGNES_API_KEY: ${{ secrets.AGNES_API_KEY }}
-        run: python pipeline.py --script script.json
+        run: python pipeline.py --script script.json --fallback-ffmpeg
       - uses: actions/upload-artifact@v4
         if: always()
         with:
